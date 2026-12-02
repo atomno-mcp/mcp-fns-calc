@@ -2,7 +2,7 @@
 
 Локальные тулзы (без токена, офлайн, детерминированно): calc_vat, calc_usn,
 calc_insurance_ip, calc_ndfl, calc_patent, calc_penalty, get_rates (снапшот).
-Hosted-тулзы (тариф Pro, ключ MCP_FNS_CALC_TOKEN): check_selfemployed,
+Серверные инструменты по ранее выданному MCP_FNS_CALC_TOKEN: check_selfemployed,
 check_ip_status, check_disqualified, check_account_block, check_tax_arrears
 и доступ к серверному справочнику через get_rates(fresh=True).
 """
@@ -30,16 +30,14 @@ mcp: FastMCP = FastMCP(
     name="atomno-mcp-fns-calc",
     version=__version__,
     instructions=(
-        "Russian tax calculators + fiscal-status checks for accountants, sole "
-        "proprietors (ИП) and small business. Calculators (VAT, USN, ИП insurance "
-        "contributions, progressive NDFL 2025+, patent/ПСН, late-payment penalty) "
-        "run locally and offline on a bundled rates snapshot — no key needed. "
-        "Live status checks (self-employed/НПД, ИП/ОКВЭД, disqualified persons, "
-        "account blocks, tax arrears) and server-side reference tables go through the Atomno "
-        "hosted API and need a Pro key (MCP_FNS_CALC_TOKEN). For VAT, ask which rate applies "
-        "and whether the amount includes VAT if either detail is missing. Every calculation "
-        "carries a disclaimer and a source reference. Get a key at "
-        "https://atomno-mcp.ru/pricing#fns-calc-pro."
+        "Локальные калькуляторы НДС, УСН, взносов ИП, НДФЛ, патента и пеней "
+        "работают без ключа. get_rates(fresh=false) возвращает встроенный "
+        f"справочник от {rates.SNAPSHOT_DATE}. Ставки на дату операции "
+        "проверяйте по официальным источникам. Для расчёта НДС уточните ставку "
+        "и входит ли НДС в исходную сумму, если это неизвестно. "
+        "Если вам ранее выдали ключ для серверных проверок фискальных статусов "
+        "или серверного справочника, задайте его в MCP_FNS_CALC_TOKEN. "
+        "Самостоятельное размещённое подключение к этим проверкам не подтверждено."
     ),
 )
 
@@ -73,9 +71,12 @@ def _no_token_hint() -> dict[str, Any]:
     return {
         "error": "missing_token",
         "message_ru": (
-            "Для проверок фискальных статусов и серверного справочника нужен "
-            "MCP_FNS_CALC_TOKEN (тариф Pro). Калькуляторы работают без ключа. "
-            "Ключ: https://atomno-mcp.ru/pricing#fns-calc-pro"
+            "Серверная проверка или запрос справочника требует действующий ключ. "
+            "Если ключ уже выдан для этих методов, задайте его в MCP_FNS_CALC_TOKEN. "
+            "Самостоятельное размещённое подключение к этим проверкам не подтверждено. "
+            "Без ключа доступны локальные калькуляторы и get_rates(fresh=false), "
+            f"встроенный справочник от {rates.SNAPSHOT_DATE}. "
+            "Ставки на дату операции проверяйте по официальным источникам."
         ),
         "disclaimer": rates.DISCLAIMER,
     }
@@ -215,54 +216,79 @@ async def calc_patent(
 
 @mcp.tool
 async def calc_penalty(
-    amount: Annotated[float, Field(ge=0, description="Сумма недоимки (руб.), на которую начисляются пени.")],
-    days: Annotated[int, Field(ge=0, description="Число календарных дней просрочки с даты, когда платёж должен был быть уплачен.")],
-    key_rate: Annotated[float | None, Field(default=None, description="Ключевая ставка ЦБ РФ, % годовых. Если не задана — берётся из встроенного снапшота (см. snapshot_date в ответе).")] = None,
-    payer: Annotated[str, Field(default="ip", description="Тип плательщика: org (организация), ip (ИП), individual (физлицо, не ИП).", pattern="^(org|ip|individual)$")] = "ip",
+    amount: Annotated[
+        float,
+        Field(ge=0, strict=True, allow_inf_nan=False, description="Постоянная сумма недоимки в рублях."),
+    ],
+    days: Annotated[
+        int | None,
+        Field(ge=0, strict=True, description="Число дней просрочки. Можно опустить при двух датах."),
+    ] = None,
+    key_rate: Annotated[
+        float | None,
+        Field(
+            ge=0,
+            le=100,
+            strict=True,
+            allow_inf_nan=False,
+            description="Одна ставка в процентах годовых для всего периода, например 15 для 15%.",
+        ),
+    ] = None,
+    payer: Annotated[
+        Literal["org", "ip", "individual"] | None,
+        Field(description="Тип плательщика: org — организация, ip — ИП, individual — физлицо."),
+    ] = None,
+    year: Annotated[
+        int | None, Field(strict=True, description="2025 или 2026. Только для ввода days без точных дат.")
+    ] = None,
+    start_date: Annotated[
+        str | None,
+        Field(description="Первый фактический день просрочки, ГГГГ-ММ-ДД. Передайте с end_date."),
+    ] = None,
+    end_date: Annotated[
+        str | None,
+        Field(description="Последний день просрочки включительно, ГГГГ-ММ-ДД. Передайте с start_date."),
+    ] = None,
 ) -> dict[str, Any]:
-    """Estimate late-payment tax penalty (пени) per NK RF art. 75 using the CBR key rate.
+    """Оценить пени за просрочку уплаты налога по ст. 75 НК РФ в 2025–2026 гг.
 
-    **When to use**
-    - Quick what-if: how much penalty accrues on a known arrears amount and delay in days.
-    - Org vs IP/individual: orgs use 1/300 for days 1–30, then 1/150; IP and individuals use 1/300 for all days.
-    - Before a payment plan or negotiation — ballpark figure, not a filing document.
+    Запрос пользователя «Сколько пеней при просрочке налога на 120 дней в 2026 году
+    у организации, если недоимка 150 000 рублей, а ставка условно 15%?»
+    соответствует amount=150000, days=120, year=2026, key_rate=15, payer="org".
 
-    **When NOT to use**
-    - Multi-period calculation where the key rate changed during the delay (this tool uses one flat rate).
-    - Penalties on non-tax debts (commercial loans, fines outside NK art. 75).
-    - Official amount on a tax notice — always take the figure from FNS/LK; use this tool only for estimates.
+    Передайте days с годом либо первый день просрочки и последний день включительно
+    как start_date и end_date. Срок уплаты сам по себе не является первым днём
+    просрочки. При смене календарного года порядковый день продолжается.
+    Если год и даты не заданы, ответ обозначит допущение о периоде 2025–2026 гг.
 
-    **Parameters**
-    - amount: principal arrears in RUB (non-negative).
-    - days: calendar days of delay (0 → penalty 0).
-    - key_rate: annual CBR %; omit to use bundled snapshot default (response includes warning_ru if default used).
-    - payer: `org` | `ip` | `individual` — selects the 1/300 vs 1/150 split for legal entities.
+    Для организации применяется 1/300 ставки за дни 1–30, 1/150 за 31–90,
+    1/300 начиная с 91-го. Для ИП и физических лиц — 1/300 за все дни.
+    Уточните тип плательщика, если он влияет на оценку. При days=0 результат нулевой.
 
-    **Returns** (dict)
-    - penalty (float): total penalty in RUB, rounded to kopecks.
-    - amount, days, key_rate, payer: echo inputs used in the formula.
-    - formula (str): human-readable breakdown.
-    - article: "ст. 75 НК РФ".
-    - snapshot_date, disclaimer, source: metadata for audit trail.
-    - warning_ru (optional): present when key_rate was taken from snapshot, not passed explicitly.
+    Калькулятор использует переданную ставку и постоянную недоимку. Для ненулевой
+    просрочки без ставки запросите у пользователя key_rate. Для расчёта по истории
+    ЕНС, изменениям суммы, ставкам по отдельным дням и законным исключениям
+    сверяйте начисление с ФНС. Вызов офлайн, без ключа и побочных эффектов.
 
-    **Limitations**
-    - Single key rate per call. Check the rates for the relevant dates at cbr.ru and calculate each sub-period separately.
-    - Does not include other sanctions (штрафы) under NK art. 122/123 — only пени art. 75.
-    - Read-only, offline, deterministic; no side effects; idempotent for identical inputs.
-
-    **Examples**
-    - Org, 100_000 RUB, 45 days, key_rate=21: days 1–30 @ amount×21%/300×30 + days 31–45 @ amount×21%/150×15.
-    - IP, 50_000 RUB, 10 days: amount×rate%/300×10 for all days.
-    - days=0 → penalty=0 regardless of amount.
+    В ответе penalty — итог в рублях с округлением до копеек, breakdown — интервалы
+    с днями, делителем ставки и суммами, assumptions_ru — допущения,
+    rule_period и source — проверенный период действия правил и ссылки на источники.
     """
-    return calculators.calc_penalty(amount, days, key_rate, payer)
+    return calculators.calc_penalty(
+        amount, days, key_rate, payer, year=year, start_date=start_date, end_date=end_date,
+    )
 
 
 @mcp.tool
 async def get_rates(
     fresh: Annotated[
-        bool, Field(description="false — встроенный справочник. true — серверный справочник, требуется API-ключ.")
+        bool,
+        Field(
+            description=(
+                "false — встроенный справочник без ключа. "
+                "true — серверный справочник по ранее выданному ключу."
+            ),
+        ),
     ] = False,
     kinds: Annotated[
         list[str] | None,
@@ -271,13 +297,12 @@ async def get_rates(
 ) -> dict[str, Any]:
     """Получить справочные ставки и лимиты перед налоговым расчётом.
 
-    По умолчанию инструмент возвращает весь встроенный справочник без ключа, включая
-    ставки НДС и дату перехода. Для расчёта пеней сверяйте ключевую ставку на дату
-    операции по данным Банка России.
+    По умолчанию инструмент возвращает встроенный справочник без ключа, включая
+    ставки НДС и дату перехода. Дата справочника указана в snapshot_date.
+    Для расчёта пеней сверяйте ключевую ставку за период по данным Банка России.
 
-    fresh=true обращается к серверному справочнику по API-ключу. kinds фильтрует
-    только серверный ответ. fetched_at отражает время выдачи, а для ставки на
-    нужную дату и истории изменений используйте официальные источники.
+    fresh=true обращается к серверному справочнику по ранее выданному ключу.
+    kinds фильтрует серверный ответ. fetched_at отражает время выдачи.
     """
     if fresh:
         return await _hosted_call("get_rates", lambda: _get_rates_fresh(kinds))
@@ -315,7 +340,7 @@ async def _get_rates_fresh(kinds: list[str] | None) -> dict[str, Any]:
 async def check_selfemployed(
     inn: Annotated[str, Field(min_length=10, max_length=12, description="ИНН физлица (10 или 12 цифр).")],
 ) -> dict[str, Any]:
-    """Check self-employed (NPD/НПД) status by taxpayer INN via FNS open data. Requires Pro API key.
+    """Check self-employed (NPD/НПД) status by taxpayer INN via FNS open data.
 
     When to use: before paying a sole proprietor as individual — mandatory NPD verification.
     When NOT to use: offline what-if math — use calculators; without token returns missing_token error.
@@ -330,7 +355,7 @@ async def check_selfemployed(
 async def check_ip_status(
     inn: Annotated[str, Field(min_length=12, max_length=12, description="ИНН ИП (12 цифр).")],
 ) -> dict[str, Any]:
-    """IP registration status, OKVED and EGRIP dates by 12-digit INN. Requires Pro API key.
+    """IP registration status, OKVED and EGRIP dates by 12-digit INN.
 
     When to use: confirm counterparty is active IP before contract/payment.
     When NOT to use: full EGRUL extract — use mcp-egrul; offline mode unavailable.
@@ -346,7 +371,7 @@ async def check_disqualified(
     inn: Annotated[str | None, Field(default=None, description="ИНН для поиска в реестре дисквалифицированных.")] = None,
     fio: Annotated[str | None, Field(default=None, description="ФИО для поиска (если нет ИНН).")] = None,
 ) -> dict[str, Any]:
-    """Match against FNS disqualified persons register by INN or FIO. Requires Pro API key.
+    """Match against FNS disqualified persons register by INN or FIO.
 
     When to use: compliance screen before appointing director/signatory; provide inn or fio.
     When NOT to use: sole evidence for legal decisions — result is indicative, verify manually.
@@ -366,7 +391,7 @@ async def check_disqualified(
 async def check_account_block(
     inn: Annotated[str, Field(min_length=10, max_length=12, description="ИНН организации/ИП.")],
 ) -> dict[str, Any]:
-    """Bank account operation suspension info from FNS (10–12 digit INN). Requires Pro API key.
+    """Bank account operation suspension info from FNS (10–12 digit INN).
 
     When to use: treasury/compliance check before large outbound payment.
     When NOT to use: real-time bank balance — different service; offline unavailable.
@@ -381,7 +406,7 @@ async def check_account_block(
 async def check_tax_arrears(
     inn: Annotated[str, Field(min_length=10, max_length=12, description="ИНН организации/ИП.")],
 ) -> dict[str, Any]:
-    """Tax arrears / debt flags from FNS Transparent Business open data. Requires Pro API key.
+    """Tax arrears / debt flags from FNS Transparent Business open data.
 
     When to use: counterparty due diligence alongside mcp-fns-check; 10–12 digit INN.
     When NOT to use: official debt certificate — request from FNS; offline unavailable.

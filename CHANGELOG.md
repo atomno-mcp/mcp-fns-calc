@@ -3,6 +3,19 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.0.0/),
 версионирование — [SemVer](https://semver.org/lang/ru/).
 
+## [0.1.10] — 2026-12-02
+
+### Fixed
+
+- В `calc_penalty` для организаций в 2025–2026 гг. с 91-го дня снова
+  применяется 1/300 ключевой ставки. Ставка для оценки передаётся явно.
+- Подсказки доступа объясняют настройку ранее выданного ключа и предлагают
+  локальные калькуляторы и встроенный справочник без ключа.
+
+### Added
+
+- Календарные границы просрочки, разбивка по интервалам и допущения расчёта.
+
 ## [0.1.9] — 2026-12-02
 
 ### Fixed
@@ -43,5 +56,6 @@
 - CLI argparse: `--help`, `--version`, `--transport`, `--host`, `--port`, `--log-level`.
 - Дисклеймер и ссылка на первоисточник в каждом ответе.
 
+[0.1.10]: https://github.com/atomno-mcp/mcp-fns-calc/releases/tag/v0.1.10
 [0.1.9]: https://github.com/atomno-mcp/mcp-fns-calc/releases/tag/v0.1.9
 [0.1.8]: https://github.com/atomno-mcp/mcp-fns-calc/releases/tag/v0.1.8

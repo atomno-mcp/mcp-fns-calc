@@ -165,9 +165,119 @@ class TestPenalty:
         r = c.calc_penalty(100_000, 40, 21, "ip")
         assert r["penalty"] == 2_800.0
 
-    def test_default_rate_warns(self) -> None:
+    def test_missing_rate_requests_input(self) -> None:
         r = c.calc_penalty(100_000, 10, payer="ip")
-        assert "warning_ru" in r
+        assert r["error"] == "validation"
+        assert "key_rate" in r["message_ru"]
+        assert "https://www.cbr.ru/hd_base/KeyRate/" in r["message_ru"]
+        assert "penalty" not in r
 
     def test_bad_payer(self) -> None:
         assert c.calc_penalty(100_000, 10, 21, "alien")["error"] == "validation"
+
+    @pytest.mark.parametrize(
+        ("days", "expected", "last_denominator"),
+        [(30, 2250, 300), (31, 2400, 150), (90, 11250, 150), (91, 11325, 300)],
+    )
+    def test_org_day_thresholds(self, days, expected, last_denominator) -> None:
+        result = c.calc_penalty(150_000, days, 15, "org", year=2025)
+        assert result["penalty"] == expected
+        assert result["breakdown"][-1]["day_to"] == days
+        assert result["breakdown"][-1]["denominator"] == last_denominator
+
+    def test_org_2026_120_day_breakdown(self) -> None:
+        result = c.calc_penalty(150_000, 120, 15, "org", year=2026)
+        assert result["penalty"] == 13_500
+        assert result["year"] == 2026 and result["key_rate_source"] == "input"
+        assert result["rule_period"] == {"start_date": "2025-01-01", "end_date": "2026-12-31"}
+        assert "16600688" in result["source"]
+        assert "История ставок не загружалась" in " ".join(result["assumptions_ru"])
+        fields = ("day_from", "day_to", "days", "denominator", "penalty")
+        assert [tuple(part[field] for field in fields) for part in result["breakdown"]] == [
+            (1, 30, 30, 300, 2250),
+            (31, 90, 60, 150, 9000),
+            (91, 120, 30, 300, 2250),
+        ]
+
+    @pytest.mark.parametrize("payer", ["ip", "individual"])
+    def test_natural_person_with_120_days_on_single_band(self, payer) -> None:
+        result = c.calc_penalty(150_000, 120, 15, payer, year=2026)
+        assert result["penalty"] == 9000
+        assert result["breakdown"] == [
+            {"day_from": 1, "day_to": 120, "days": 120, "denominator": 300, "penalty": 9000}
+        ]
+
+    def test_org_cross_year_keeps_continuous_day_index(self) -> None:
+        result = c.calc_penalty(
+            150_000, key_rate=15, payer="org", start_date="2025-12-15", end_date="2026-04-13",
+        )
+        assert result["days"] == 120 and result["penalty"] == 13_500
+        assert [(part["start_date"], part["end_date"]) for part in result["breakdown"]] == [
+            ("2025-12-15", "2026-01-13"),
+            ("2026-01-14", "2026-03-14"),
+            ("2026-03-15", "2026-04-13"),
+        ]
+        assert result["year"] is None
+
+    def test_same_day_is_one_day_and_rounds_half_up(self) -> None:
+        result = c.calc_penalty(
+            10, 1, 15, "ip", start_date="2026-02-01", end_date="2026-02-01",
+        )
+        assert result["days"] == 1
+        assert result["penalty"] == 0.01
+        assert result["breakdown"][0]["penalty"] == 0.01
+
+    def test_interval_rounding_preserves_the_final_kopeck(self) -> None:
+        result = c.calc_penalty(0.07, 91, 15, "org", year=2026)
+        assert result["penalty"] == 0.01
+        assert sum(part["penalty"] for part in result["breakdown"]) == 0.01
+
+    def test_explicit_hypothesis_without_dates_or_payer(self) -> None:
+        result = c.calc_penalty(100_000, 30, 15)
+        assert result["payer"] == "ip" and result["penalty"] == 1500
+        assert "условно" in " ".join(result["assumptions_ru"])
+        assert result["year"] is None and result["start_date"] is None
+
+    def test_no_delay_does_not_need_a_rate(self) -> None:
+        result = c.calc_penalty(100_000, 0, payer="org", year=2026)
+        assert result["penalty"] == 0 and not result["breakdown"]
+        assert result["key_rate"] is None and result["key_rate_source"] == "not_needed"
+
+    @pytest.mark.parametrize(
+        ("period", "message"),
+        [
+            ({}, "Укажите days или обе даты"),
+            ({"days": -1}, "целое неотрицательное"),
+            ({"days": 366, "year": 2026}, "не помещается"),
+            ({"days": 731}, "не помещается"),
+            ({"days": 30, "year": 2027}, "целиком в 2025–2026"),
+            ({"start_date": "2026-01-05"}, "обе даты"),
+            ({"start_date": "2026-02-29", "end_date": "2026-03-01"}, "существующие даты"),
+            ({"start_date": "20260105", "end_date": "2026-01-06"}, "ГГГГ-ММ-ДД"),
+            ({"start_date": "2026-01-05", "end_date": "2026-01-04"}, "раньше"),
+            ({"start_date": "2024-12-31", "end_date": "2025-01-01"}, "целиком в 2025–2026"),
+            ({"start_date": "2026-12-31", "end_date": "2027-01-01"}, "целиком в 2025–2026"),
+            ({"start_date": "2026-01-05", "end_date": "2026-01-06", "days": 1}, "расходится"),
+            ({"start_date": "2026-01-05", "end_date": "2026-01-06", "year": 2026}, "year не нужен"),
+        ],
+    )
+    def test_invalid_or_unsupported_period_has_no_amount(self, period, message) -> None:
+        result = c.calc_penalty(100_000, key_rate=15, payer="org", **period)
+        assert result["error"] == "validation"
+        assert message in result["message_ru"]
+        assert "penalty" not in result
+
+    @pytest.mark.parametrize(
+        ("amount", "rate", "field"),
+        [
+            (-1, 15, "amount"),
+            (float("inf"), 15, "amount"),
+            (10 ** 30, 15, "amount"),
+            (100, -1, "key_rate"),
+            (100, 101, "key_rate"),
+            (100, float("nan"), "key_rate"),
+        ],
+    )
+    def test_numeric_inputs_must_allow_a_finite_penalty(self, amount, rate, field) -> None:
+        result = c.calc_penalty(amount, 4, rate, "org", year=2026)
+        assert result["error"] == "validation" and field in result["message_ru"]

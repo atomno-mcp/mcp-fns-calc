@@ -8,7 +8,8 @@
 
 from __future__ import annotations
 
-from decimal import ROUND_HALF_UP, Decimal
+from datetime import date, timedelta
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from typing import Any
 
 from . import rates
@@ -302,58 +303,174 @@ def calc_patent(
 
 # --- Пени --------------------------------------------------------------------
 
+_PENALTY_RULE_FROM = date(2025, 1, 1)
+_PENALTY_RULE_TO = date(2026, 12, 31)
+_PENALTY_SOURCE_2025 = "https://www.nalog.gov.ru/rn38/ifns/ifns3852/events/15717525/"
+_PENALTY_SOURCE_2026 = "https://www.nalog.gov.ru/rn91/ifns/ifns7/info/16600688/"
+_PENALTY_CBR_SOURCE = "https://www.cbr.ru/hd_base/KeyRate/"
+# A numeric JSON result retains kopeck precision even over the full supported period.
+_PENALTY_MAX_AMOUNT = Decimal("9999999999999.99")
+_PENALTY_SCOPE_ERROR = (
+    "Поддерживается непрерывная просрочка целиком в 2025–2026 гг. "
+    "Для более ранних и поздних дней и переходов за границы этого периода "
+    "проверьте начисление в ФНС с учётом даты возникновения недоимки и правил того периода."
+)
+
+
 def calc_penalty(
     amount: float,
-    days: int,
+    days: int | None = None,
     key_rate: float | None = None,
-    payer: str = "ip",
+    payer: str | None = None,
+    *,
+    year: int | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
 ) -> dict[str, Any]:
-    """Пени за просрочку уплаты налога.
+    """Оценка налоговых пеней 2025–2026 при постоянной недоимке и ключевой ставке."""
+    try:
+        amt = _dec(amount)
+        if not amt.is_finite() or not 0 <= amt <= _PENALTY_MAX_AMOUNT:
+            raise ValueError(f"Укажите amount от 0 до {_PENALTY_MAX_AMOUNT:f} рублей.")
+        if payer not in (None, "org", "ip", "individual"):
+            raise ValueError("Укажите payer: org (организация), ip (ИП) или individual (физлицо).")
+        if days is not None and (type(days) is not int or days < 0):
+            raise ValueError("Укажите days как целое неотрицательное число.")
 
-    payer='org' (организация): 1/300 за первые 30 дней, 1/150 с 31-го дня.
-    payer='ip'|'individual': 1/300 за весь период.
-    key_rate — ключевая ставка ЦБ РФ, % годовых (если не задана — снапшот,
-    сверять с cbr.ru). Для нескольких ставок разбейте расчёт по периодам.
-    """
-    if days < 0:
-        return {"error": "validation", "message_ru": "days не может быть отрицательным."}
-    amt = _dec(amount)
-    rate = _dec(key_rate) if key_rate is not None else rates.CBR_KEY_RATE_DEFAULT
-    rate_used_default = key_rate is None
+        start, end, days = _penalty_period(days, year, start_date, end_date)
+        rate = _dec(key_rate) if key_rate is not None else None
+        if rate is None and days:
+            raise ValueError(
+                "Укажите key_rate в процентах годовых для всего периода или явную "
+                f"условную ставку для оценки. История ключевой ставки: {_PENALTY_CBR_SOURCE}"
+            )
+        if rate is not None and (not rate.is_finite() or not 0 <= rate <= 100):
+            raise ValueError("Укажите key_rate от 0 до 100 в процентах годовых, например 15.")
+    except InvalidOperation:
+        return {"error": "validation", "message_ru": "Укажите числовые amount и key_rate."}
+    except ValueError as exc:
+        return {"error": "validation", "message_ru": str(exc)}
 
-    if payer == "org":
-        d1 = min(days, 30)
-        d2 = max(0, days - 30)
-        # Пеня по фракции ставки: сумма × (rate/100) × (1/N) × дни
-        pen1 = amt * rate / Decimal("100") / Decimal("300") * Decimal(d1)
-        pen2 = amt * rate / Decimal("100") / Decimal("150") * Decimal(d2)
-        penalty = pen1 + pen2
-        formula = (
-            f"{amount} × {float(rate)}%/300 × {d1}дн + "
-            f"{amount} × {float(rate)}%/150 × {d2}дн = {_money(penalty)}"
+    assumptions = ["Недоимка постоянна. Платежи, сальдо ЕНС и исключения не учтены."]
+    if start is None:
+        if year is None:
+            assumptions.append(
+                "Год и даты не заданы. Вся просрочка условно отнесена к 2025–2026 гг."
+            )
+        else:
+            assumptions.append(f"Без точных дат вся просрочка отнесена к {year} году.")
+    if payer is None:
+        assumptions.append("Вид плательщика не указан. По умолчанию применён расчёт для ИП.")
+        payer = "ip"
+    if rate is not None:
+        assumptions.append(
+            "Одна ставка из запроса применена ко всем дням. История ставок не загружалась."
         )
-    elif payer in ("ip", "individual"):
-        penalty = amt * rate / Decimal("100") / Decimal("300") * Decimal(days)
-        formula = f"{amount} × {float(rate)}%/300 × {days}дн = {_money(penalty)}"
-    else:
-        return {"error": "validation", "message_ru": "payer должен быть 'org', 'ip' или 'individual'."}
 
-    result = _envelope(
+    calculation_rate = rate if rate is not None else Decimal(0)
+    breakdown, penalty = _penalty_breakdown(amt, calculation_rate, days, payer, start)
+    parts = [
+        f"{amt:f} × {calculation_rate:f}%/{part['denominator']} × {part['days']} дн."
+        for part in breakdown
+    ]
+    formula = f"{' + '.join(parts)} = {penalty:.2f} ₽" if parts else "0 дней = 0.00 ₽"
+    return _envelope(
         {
             "amount": _money(amt),
             "days": days,
-            "key_rate": float(rate),
+            "key_rate": float(rate) if rate is not None else None,
             "payer": payer,
-            "penalty": _money(penalty),
+            "year": year,
+            "start_date": start.isoformat() if start else None,
+            "end_date": end.isoformat() if end else None,
+            "penalty": float(penalty),
             "formula": formula,
+            "breakdown": breakdown,
+            "rule_period": {
+                "start_date": _PENALTY_RULE_FROM.isoformat(),
+                "end_date": _PENALTY_RULE_TO.isoformat(),
+            },
+            "key_rate_source": "input" if rate is not None else "not_needed",
+            "assumptions_ru": assumptions,
         },
-        source=rates.source_note(2025),
+        source=(
+            f"Ст. 75 НК РФ. Разъяснения ФНС за 2025 год: {_PENALTY_SOURCE_2025} "
+            f"и за 2026 год: {_PENALTY_SOURCE_2026}. "
+            f"История ключевой ставки Банка России: {_PENALTY_CBR_SOURCE}"
+        ),
         article="ст. 75 НК РФ",
     )
-    if rate_used_default:
-        result["warning_ru"] = (
-            "Ключевая ставка взята из встроенного справочника. Проверьте ставку за период "
-            "на cbr.ru. Для периодов с разной ставкой "
-            "расчёт по одной ставке приблизителен."
+
+
+def _penalty_period(
+    days: int | None, year: int | None, start_date: str | None, end_date: str | None,
+) -> tuple[date | None, date | None, int]:
+    if start_date is None and end_date is None:
+        if days is None:
+            raise ValueError("Укажите days или обе даты: start_date и end_date.")
+        if year is not None and (
+            type(year) is not int or year not in (_PENALTY_RULE_FROM.year, _PENALTY_RULE_TO.year)
+        ):
+            raise ValueError(_PENALTY_SCOPE_ERROR)
+        max_days = (
+            (date(year, 12, 31) - date(year, 1, 1)).days + 1
+            if year is not None
+            else (_PENALTY_RULE_TO - _PENALTY_RULE_FROM).days + 1
         )
-    return result
+        if days > max_days:
+            raise ValueError("Укажите даты: число days не помещается в выбранный период.")
+        return None, None, days
+
+    if start_date is None or end_date is None:
+        raise ValueError("Передайте обе даты просрочки: start_date и end_date.")
+    if year is not None:
+        raise ValueError("При точных start_date и end_date параметр year не нужен.")
+    try:
+        start = date.fromisoformat(start_date)
+        end = date.fromisoformat(end_date)
+        if start.isoformat() != start_date or end.isoformat() != end_date:
+            raise ValueError
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Укажите существующие даты в формате ГГГГ-ММ-ДД.") from exc
+    if end < start:
+        raise ValueError("end_date не может быть раньше start_date.")
+    if start < _PENALTY_RULE_FROM or end > _PENALTY_RULE_TO:
+        raise ValueError(_PENALTY_SCOPE_ERROR)
+    duration = (end - start).days + 1
+    if days is not None and days != duration:
+        raise ValueError(f"Число days расходится с датами: в интервале {duration} дн. включительно.")
+    return start, end, duration
+
+
+def _penalty_breakdown(
+    amount: Decimal, rate: Decimal, days: int, payer: str, start: date | None,
+) -> tuple[list[dict[str, Any]], Decimal]:
+    bands = ((1, 30, 300), (31, 90, 150), (91, days, 300))
+    if payer != "org":
+        bands = ((1, days, 300),)
+    parts: list[dict[str, Any]] = []
+    weighted_days = 0
+    total = Decimal(0)
+    with localcontext() as context:
+        context.prec = 64
+        for first, last, denominator in bands:
+            last = min(last, days)
+            if first > last:
+                break
+            duration = last - first + 1
+            weighted_days += duration * (300 // denominator)
+            cumulative = _round_money(amount * rate * weighted_days / Decimal(30000))
+            # Allocate each rounded cumulative increment so the displayed rows sum to the total.
+            part: dict[str, Any] = {
+                "day_from": first,
+                "day_to": last,
+                "days": duration,
+                "denominator": denominator,
+                "penalty": float(cumulative - total),
+            }
+            if start is not None:
+                part["start_date"] = (start + timedelta(days=first - 1)).isoformat()
+                part["end_date"] = (start + timedelta(days=last - 1)).isoformat()
+            parts.append(part)
+            total = cumulative
+    return parts, total
