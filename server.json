@@ -7,13 +7,13 @@
     "url": "https://github.com/atomno-mcp/mcp-fns-calc",
     "source": "github"
   },
-  "version": "0.1.8",
+  "version": "0.1.9",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "atomno-mcp-fns-calc",
-      "version": "0.1.8",
+      "version": "0.1.9",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -21,7 +21,7 @@
       "environmentVariables": [
         {
           "name": "MCP_FNS_CALC_TOKEN",
-          "description": "API key (Pro tier) for live fiscal-status checks and fresh rates. Calculators work without it.",
+          "description": "API key (Pro tier) for live fiscal-status checks and the hosted rates reference. Calculators work without it.",
           "isRequired": false,
           "isSecret": true
         }

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+
+import pytest
+
 from mcp_fns_calc import calculators as c
 
 
@@ -14,6 +18,55 @@ class TestVat:
         r = c.calc_vat(1200, 20, "extract")
         assert r["net"] == 1000.0 and r["vat"] == 200.0 and r["gross"] == 1200.0
 
+    @pytest.mark.parametrize("rate", [0, 5, 7, 10, 20, 22])
+    @pytest.mark.parametrize("mode", ["add", "extract"])
+    def test_explicit_rates_and_modes(self, rate: int, mode: str) -> None:
+        net = 100_000
+        vat = rate * 1_000
+        gross = net + vat
+        result = c.calc_vat(net if mode == "add" else gross, rate, mode)
+        assert (result["net"], result["vat"], result["gross"]) == (net, vat, gross)
+        assert result["rate"] == rate and result["mode"] == mode
+
+    def test_extract_22_formula_and_source(self) -> None:
+        result = c.calc_vat(122_000, 22, "extract")
+        assert "22/122" in result["formula"]
+        assert "https://www.nalog.gov.ru/new2026/" in result["source"]
+        assert "2025" not in result["source"]
+
+    @pytest.mark.parametrize(
+        ("amount", "rate", "mode", "expected", "formula"),
+        [
+            (0.03, 20, "extract", (0.02, 0.01, 0.03), "0.03 − 0.01 = 0.02"),
+            (0.03, 20, "add", (0.03, 0.01, 0.04), "0.03 + 0.01 = 0.04"),
+            (1.03, 22, "extract", (0.84, 0.19, 1.03), "1.03 − 0.19 = 0.84"),
+            (1.03, 22, "add", (1.03, 0.23, 1.26), "1.03 + 0.23 = 1.26"),
+        ],
+    )
+    def test_rounding_preserves_the_total(self, amount, rate, mode, expected, formula) -> None:
+        result = c.calc_vat(amount, rate, mode)
+        net, vat, gross = (result[key] for key in ("net", "vat", "gross"))
+        assert (net, vat, gross) == expected
+        assert Decimal(str(net)) + Decimal(str(vat)) == Decimal(str(gross))
+        assert formula in result["formula"]
+
+    @pytest.mark.parametrize(
+        ("parameters", "prompt"),
+        [
+            ({}, ("ставку НДС", "включает ли сумма")),
+            ({"mode": "extract"}, ("ставку НДС", "дату")),
+            ({"rate": 22}, ("включает ли сумма", "extract", "add")),
+        ],
+    )
+    def test_ambiguous_request_requires_clarification(self, parameters, prompt) -> None:
+        result = c.calc_vat(122_000, **parameters)
+        assert result["error"] == "validation"
+        assert all(text in result["message_ru"] for text in prompt)
+        assert not result.keys() & {"net", "vat", "gross"}
+
+    def test_amount_must_be_finite(self) -> None:
+        assert c.calc_vat(float("inf"), 22, "extract")["error"] == "validation"
+
     def test_bad_rate(self) -> None:
         assert c.calc_vat(1000, 13, "add")["error"] == "validation"
 
@@ -21,7 +74,7 @@ class TestVat:
         assert c.calc_vat(1000, 20, "sideways")["error"] == "validation"
 
     def test_has_disclaimer(self) -> None:
-        assert "disclaimer" in c.calc_vat(1000)
+        assert "disclaimer" in c.calc_vat(1000, 20, "add")
 
 
 class TestUsn:

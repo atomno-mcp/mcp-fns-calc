@@ -21,6 +21,14 @@ async def test_get_rates_snapshot_offline() -> None:
     assert result["mode"] == "snapshot"
     assert "disclaimer" in result
     assert "cbr_key_rate_default" in result
+    assert result["vat"] == {
+        "standard_rate_2025": 20,
+        "standard_rate_since_2026": 22,
+        "effective_from": "2026-01-01",
+        "reduced_rates": [0, 10],
+        "usn_special_rates": [5, 7],
+        "source_url": "https://www.nalog.gov.ru/new2026/",
+    }
 
 
 @pytest.mark.asyncio
@@ -59,6 +67,14 @@ async def test_check_selfemployed_no_token(monkeypatch: pytest.MonkeyPatch) -> N
 async def test_calc_vat_add_mode() -> None:
     result = await calc_vat(amount=1000.0, rate=20, mode="add")
     assert result["vat"] == 200.0
+
+
+@pytest.mark.asyncio
+async def test_calc_vat_does_not_infer_rate_or_mode() -> None:
+    result = await calc_vat(amount=122_000)
+    assert result["error"] == "validation"
+    assert "включает ли сумма НДС" in result["message_ru"]
+    assert not result.keys() & {"net", "vat", "gross"}
 
 
 @pytest.mark.asyncio

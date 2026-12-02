@@ -16,59 +16,84 @@ from . import rates
 _CENTS = Decimal("0.01")
 
 
+def _round_money(value: Decimal) -> Decimal:
+    return value.quantize(_CENTS, rounding=ROUND_HALF_UP)
+
+
 def _money(value: Decimal) -> float:
     """Округлить до копеек и вернуть float (для JSON-сериализации в MCP-ответе)."""
-    return float(value.quantize(_CENTS, rounding=ROUND_HALF_UP))
+    return float(_round_money(value))
 
 
 def _dec(value: float | int | str | Decimal) -> Decimal:
     return value if isinstance(value, Decimal) else Decimal(str(value))
 
 
-def _envelope(payload: dict[str, Any], year: int, article: str) -> dict[str, Any]:
+def _envelope(payload: dict[str, Any], *, article: str, source: str) -> dict[str, Any]:
     payload["article"] = article
     payload["disclaimer"] = rates.DISCLAIMER
-    payload["source"] = rates.source_note(year)
+    payload["source"] = source
     payload["snapshot_date"] = rates.SNAPSHOT_DATE
     return payload
 
 
 # --- НДС ---------------------------------------------------------------------
 
-def calc_vat(amount: float, rate: float = 20.0, mode: str = "add") -> dict[str, Any]:
-    """НДС: начислить сверху (add) или выделить из суммы (extract).
-
-    rate — 20/10/0 (общие) или 5/7 (спец-ставки УСН с 2025). mode:
-      add     — amount это сумма без НДС, считаем НДС и итог с НДС;
-      extract — amount это сумма с НДС, выделяем НДС и сумму без НДС.
-    """
+def calc_vat(amount: float, rate: float | None = None, mode: str | None = None) -> dict[str, Any]:
+    """Рассчитать НДС по заданной ставке и составу исходной суммы."""
+    if rate is None or mode is None:
+        clarification = []
+        if rate is None:
+            clarification.append(
+                "Уточните применимую ставку НДС. Для обычной реализации с 01.01.2026 "
+                "основная ставка составляет 22%. Если ставка неизвестна, уточните дату "
+                "и вид операции."
+            )
+        if mode is None:
+            clarification.append(
+                "Уточните, включает ли сумма НДС. Передайте mode='extract' для суммы с НДС "
+                "или mode='add' для суммы без НДС."
+            )
+        return {"error": "validation", "message_ru": " ".join(clarification)}
     r = _dec(rate)
-    if r not in rates.VAT_RATES and r not in rates.VAT_USN_SPECIAL:
-        return {"error": "validation", "message_ru": f"Недопустимая ставка НДС: {rate}. Разрешены 20/10/0/5/7."}
+    if r not in rates.VAT_RATES | rates.VAT_USN_SPECIAL:
+        return {"error": "validation", "message_ru": "Укажите ставку НДС 22, 20, 10, 0, 5 или 7%."}
     a = _dec(amount)
-    if a < 0:
-        return {"error": "validation", "message_ru": "Сумма не может быть отрицательной."}
+    if not a.is_finite() or a < 0:
+        return {"error": "validation", "message_ru": "Укажите конечную неотрицательную сумму."}
+    percent = int(r)
     if mode == "add":
-        vat = a * r / Decimal("100")
-        net, gross = a, a + vat
-        formula = f"НДС = {amount} × {rate}% = {_money(vat)}; итого = {_money(gross)}"
+        net = _round_money(a)
+        vat = _round_money(a * r / Decimal("100"))
+        gross = net + vat
+        formula = (
+            f"НДС = {amount} × {percent}% = {vat}. "
+            f"Итого = {net} + {vat} = {gross}"
+        )
     elif mode == "extract":
-        vat = a * r / (Decimal("100") + r)
-        net, gross = a - vat, a
-        formula = f"НДС = {amount} × {rate}/(100+{rate}) = {_money(vat)}; без НДС = {_money(net)}"
+        gross = _round_money(a)
+        vat = _round_money(a * r / (Decimal("100") + r))
+        net = gross - vat
+        formula = (
+            f"НДС = {amount} × {percent}/{100 + percent} = {vat}. "
+            f"Без НДС = {gross} − {vat} = {net}"
+        )
     else:
         return {"error": "validation", "message_ru": "mode должен быть 'add' или 'extract'."}
     return _envelope(
         {
-            "net": _money(net),
-            "vat": _money(vat),
-            "gross": _money(gross),
+            "net": float(net),
+            "vat": float(vat),
+            "gross": float(gross),
             "rate": float(r),
             "mode": mode,
             "formula": formula,
         },
-        year=2025,
         article="ст. 164, 168 НК РФ",
+        source=(
+            "Расчёт по ставке из запроса. Для выбора ставки учитывайте дату и вид операции. "
+            f"Разъяснения ФНС о переходе на 22% с 01.01.2026 — {rates.VAT_SOURCE_URL}"
+        ),
     )
 
 
@@ -119,7 +144,7 @@ def calc_usn(
                     f"− авансы {_money(adv)} = {_money(to_pay)}"
                 ),
             },
-            year=2025,
+            source=rates.source_note(2025),
             article="ст. 346.20, 346.21 НК РФ",
         )
 
@@ -147,7 +172,7 @@ def calc_usn(
                     f"к уплате max(налог, мин) − авансы = {_money(to_pay)}"
                 ),
             },
-            year=2025,
+            source=rates.source_note(2025),
             article="ст. 346.18, 346.20, 346.21 НК РФ",
         )
 
@@ -187,7 +212,7 @@ def calc_insurance_ip(income: float, year: int = 2025, months: int = 12) -> dict
                 f"(потолок {_money(cap)}); итого = {_money(total)}"
             ),
         },
-        year=year,
+        source=rates.source_note(year),
         article="ст. 430 НК РФ",
     )
 
@@ -234,7 +259,7 @@ def calc_ndfl(income: float, deductions: float = 0.0, year: int = 2025) -> dict[
             "effective_rate": float(effective.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
             "breakdown": breakdown,
         },
-        year=year,
+        source=rates.source_note(year),
         article="п. 1 ст. 224 НК РФ",
     )
 
@@ -270,7 +295,7 @@ def calc_patent(
                 f"− взносы {_money(reduction)} = {_money(to_pay)}"
             ),
         },
-        year=2025,
+        source=rates.source_note(2025),
         article="ст. 346.50, 346.51 НК РФ",
     )
 
@@ -288,7 +313,7 @@ def calc_penalty(
     payer='org' (организация): 1/300 за первые 30 дней, 1/150 с 31-го дня.
     payer='ip'|'individual': 1/300 за весь период.
     key_rate — ключевая ставка ЦБ РФ, % годовых (если не задана — снапшот,
-    сверять с cbr.ru). Для точного многопериодного расчёта — hosted get_rates.
+    сверять с cbr.ru). Для нескольких ставок разбейте расчёт по периодам.
     """
     if days < 0:
         return {"error": "validation", "message_ru": "days не может быть отрицательным."}
@@ -322,13 +347,13 @@ def calc_penalty(
             "penalty": _money(penalty),
             "formula": formula,
         },
-        year=2025,
+        source=rates.source_note(2025),
         article="ст. 75 НК РФ",
     )
     if rate_used_default:
         result["warning_ru"] = (
-            "Ключевая ставка взята из снапшота — проверьте актуальную на cbr.ru "
-            "или используйте свежий get_rates (Pro). Для периодов с разной ставкой "
+            "Ключевая ставка взята из встроенного справочника. Проверьте ставку за период "
+            "на cbr.ru. Для периодов с разной ставкой "
             "расчёт по одной ставке приблизителен."
         )
     return result

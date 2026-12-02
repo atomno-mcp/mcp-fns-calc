@@ -3,8 +3,8 @@
 Локальные тулзы (без токена, офлайн, детерминированно): calc_vat, calc_usn,
 calc_insurance_ip, calc_ndfl, calc_patent, calc_penalty, get_rates (снапшот).
 Hosted-тулзы (тариф Pro, ключ MCP_FNS_CALC_TOKEN): check_selfemployed,
-check_ip_status, check_disqualified, check_account_block, check_tax_arrears и
-свежий get_rates. Каждый ответ содержит disclaimer и ссылку на первоисточник.
+check_ip_status, check_disqualified, check_account_block, check_tax_arrears
+и доступ к серверному справочнику через get_rates(fresh=True).
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import argparse
 import asyncio
 import atexit
 import logging
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
 from pydantic import Field
@@ -28,14 +28,16 @@ logger = logging.getLogger("mcp_fns_calc")
 
 mcp: FastMCP = FastMCP(
     name="atomno-mcp-fns-calc",
+    version=__version__,
     instructions=(
         "Russian tax calculators + fiscal-status checks for accountants, sole "
         "proprietors (ИП) and small business. Calculators (VAT, USN, ИП insurance "
         "contributions, progressive NDFL 2025+, patent/ПСН, late-payment penalty) "
         "run locally and offline on a bundled rates snapshot — no key needed. "
         "Live status checks (self-employed/НПД, ИП/ОКВЭД, disqualified persons, "
-        "account blocks, tax arrears) and always-fresh rates go through the Atomno "
-        "hosted API and need a Pro key (MCP_FNS_CALC_TOKEN). Every answer "
+        "account blocks, tax arrears) and server-side reference tables go through the Atomno "
+        "hosted API and need a Pro key (MCP_FNS_CALC_TOKEN). For VAT, ask which rate applies "
+        "and whether the amount includes VAT if either detail is missing. Every calculation "
         "carries a disclaimer and a source reference. Get a key at "
         "https://atomno-mcp.ru/pricing#fns-calc-pro."
     ),
@@ -71,8 +73,8 @@ def _no_token_hint() -> dict[str, Any]:
     return {
         "error": "missing_token",
         "message_ru": (
-            "Не задан MCP_FNS_CALC_TOKEN. Live-проверки фискальных статусов — "
-            "платные (тариф Pro). Калькуляторы работают и без ключа. "
+            "Для проверок фискальных статусов и серверного справочника нужен "
+            "MCP_FNS_CALC_TOKEN (тариф Pro). Калькуляторы работают без ключа. "
             "Ключ: https://atomno-mcp.ru/pricing#fns-calc-pro"
         ),
         "disclaimer": rates.DISCLAIMER,
@@ -98,32 +100,33 @@ async def _hosted_call(name: str, coro_factory) -> dict[str, Any]:
 
 # ============================ КАЛЬКУЛЯТОРЫ (офлайн) ============================
 
-@mcp.tool
+@mcp.tool(annotations={"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False})
 async def calc_vat(
-    amount: Annotated[float, Field(ge=0, description="Сумма (без НДС для add, с НДС для extract).")],
-    rate: Annotated[float, Field(default=20, description="Ставка НДС: 20/10/0 или спец 5/7 (УСН с 2025).")] = 20,
-    mode: Annotated[str, Field(default="add", description="add — начислить сверху; extract — выделить из суммы.", pattern="^(add|extract)$")] = "add",
+    amount: Annotated[
+        float, Field(ge=0, allow_inf_nan=False, description="Сумма в рублях без НДС для add, с НДС для extract.")
+    ],
+    rate: Annotated[
+        float | None,
+        Field(
+            description="Явная ставка в процентах. Основная с 01.01.2026 — 22%, историческая — 20%, другие — 10, 0, 5 и 7%.",
+            examples=[22, 20, 10, 0, 5, 7],
+        ),
+    ] = None,
+    mode: Annotated[
+        Literal["add", "extract"] | None,
+        Field(description="add начисляет НДС на сумму без налога. extract выделяет его из суммы с НДС."),
+    ] = None,
 ) -> dict[str, Any]:
-    """Compute Russian VAT (НДС): add on top of net or extract from gross (NK RF art. 164, 168).
+    """Рассчитать НДС по одной известной ставке и вернуть сумму без налога, НДС и итог.
 
-    **When to use**
-    - Invoice line: net→gross (mode=add) or gross→net+VAT (mode=extract).
-    - USN taxpayers on special VAT rates 5% or 7% (from 2025 rules).
-    - Quick sanity check before bookkeeping export.
+    Используйте add, если исходная сумма без НДС, и extract, если НДС уже включён.
+    Уточните у пользователя ставку и состав суммы, если они не указаны.
+    Для выбора применимой ставки учитывайте дату и вид операции. Офлайн get_rates
+    показывает переход основной ставки с 20% в 2025 году на 22% с 01.01.2026.
 
-    **When NOT to use**
-    - VAT declaration filing, multi-rate invoices, or export/zero-rate cases.
-    - Mixed taxable/exempt lines — sum per line in accounting software.
-
-    **Parameters**
-    - amount: base sum in RUB (net for add, gross for extract).
-    - rate: 20, 10, 0, 5, or 7 (percent).
-    - mode: `add` | `extract`.
-
-    **Returns**: {net, vat, gross, rate, mode, formula, article, disclaimer, snapshot_date}.
-
-    **Limitations**: read-only, offline, single-rate line; no side effects.
-    **Example**: amount=100000, rate=20, mode=add → vat=20000, gross=120000.
+    Пример: amount=122000, rate=22, mode=extract → net=100000, vat=22000.
+    Для сумм с разными ставками выполняйте расчёт по каждой части отдельно.
+    Инструмент работает офлайн, без ключа и побочных эффектов.
     """
     return calculators.calc_vat(amount, rate, mode)
 
@@ -244,7 +247,7 @@ async def calc_penalty(
     - warning_ru (optional): present when key_rate was taken from snapshot, not passed explicitly.
 
     **Limitations**
-    - Single key rate for the whole period; for rate changes call get_rates(fresh=true) and run per sub-period manually.
+    - Single key rate per call. Check the rates for the relevant dates at cbr.ru and calculate each sub-period separately.
     - Does not include other sanctions (штрафы) under NK art. 122/123 — only пени art. 75.
     - Read-only, offline, deterministic; no side effects; idempotent for identical inputs.
 
@@ -258,32 +261,37 @@ async def calc_penalty(
 
 @mcp.tool
 async def get_rates(
-    fresh: Annotated[bool, Field(default=False, description="true — тянуть свежие ставки с hosted (нужен ключ Pro); false — офлайн-снапшот.")] = False,
-    kinds: Annotated[list[str] | None, Field(default=None, description="Фильтр: cbr_key_rate | ip_fixed_contrib | usn_limits | ndfl_scale | deflator.")] = None,
+    fresh: Annotated[
+        bool, Field(description="false — встроенный справочник. true — серверный справочник, требуется API-ключ.")
+    ] = False,
+    kinds: Annotated[
+        list[str] | None,
+        Field(description="Фильтр серверного режима: cbr_key_rate, ip_fixed_contrib, ip_1pct_cap, usn_limits, ndfl_scale."),
+    ] = None,
 ) -> dict[str, Any]:
-    """Tax rates and limits: offline snapshot (default) or live hosted pull (fresh=true, Pro key).
+    """Получить справочные ставки и лимиты перед налоговым расчётом.
 
-    **When to use**
-    - Before calc_penalty: pass fresh CBR key_rate or read cbr_key_rate_default from snapshot.
-    - Before calc_usn/calc_insurance_ip: verify USN income limits and IP contribution fixed amounts.
-    - kinds filter narrows response: cbr_key_rate | ip_fixed_contrib | usn_limits | ndfl_scale | deflator.
+    По умолчанию инструмент возвращает весь встроенный справочник без ключа, включая
+    ставки НДС и дату перехода. Для расчёта пеней сверяйте ключевую ставку на дату
+    операции по данным Банка России.
 
-    **When NOT to use**
-    - Legal interpretation of limits — snapshot may lag; use fresh=true for production DD.
-
-    **Parameters**
-    - fresh: false (default) = bundled snapshot, no network; true = hosted API (MCP_FNS_CALC_TOKEN).
-    - kinds: optional list to subset tables.
-
-    **Returns**: rate tables, snapshot_date (offline) or live payload + disclaimer.
-
-    **Limitations**: fresh=true requires Pro token; snapshot date fixed at package build time.
+    fresh=true обращается к серверному справочнику по API-ключу. kinds фильтрует
+    только серверный ответ. fetched_at отражает время выдачи, а для ставки на
+    нужную дату и истории изменений используйте официальные источники.
     """
     if fresh:
         return await _hosted_call("get_rates", lambda: _get_rates_fresh(kinds))
     return {
         "mode": "snapshot",
         "snapshot_date": rates.SNAPSHOT_DATE,
+        "vat": {
+            "standard_rate_2025": int(rates.VAT_STANDARD_2025),
+            "standard_rate_since_2026": int(rates.VAT_STANDARD_2026),
+            "effective_from": rates.VAT_STANDARD_EFFECTIVE_FROM,
+            "reduced_rates": sorted(int(rate) for rate in rates.VAT_REDUCED),
+            "usn_special_rates": sorted(int(rate) for rate in rates.VAT_USN_SPECIAL),
+            "source_url": rates.VAT_SOURCE_URL,
+        },
         "ip_fixed_contrib": {str(y): float(v["fixed"]) for y, v in rates.IP_CONTRIBUTIONS.items()},
         "ip_1pct_cap": {str(y): float(v["cap_1pct"]) for y, v in rates.IP_CONTRIBUTIONS.items()},
         "ndfl_scale_2025": [
@@ -291,7 +299,7 @@ async def get_rates(
         ],
         "usn_income_limit": {str(y): float(v) for y, v in rates.USN_INCOME_LIMIT.items()},
         "cbr_key_rate_default": float(rates.CBR_KEY_RATE_DEFAULT),
-        "note_ru": "Снапшот на дату сборки. Для гарантированно свежих ставок — fresh=true (тариф Pro).",
+        "note_ru": "Встроенные сведения. Ставки на дату операции проверяйте по официальным источникам.",
         "disclaimer": rates.DISCLAIMER,
     }
 

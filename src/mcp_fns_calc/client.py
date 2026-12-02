@@ -2,7 +2,7 @@
 
 Тонкая обёртка над httpx: один общий AsyncClient, заголовок X-API-Key, маппинг
 ошибок в FnsCalcError. Никакой бизнес-логики — только транспорт для live-проверок
-фискальных статусов и свежих справочников. Проверки проксируются на лету;
+фискальных статусов и серверного справочника. Проверки проксируются на лету;
 ПДн третьих лиц на нашей стороне не персистятся.
 """
 
@@ -77,7 +77,7 @@ class FnsCalcClient:
     async def check_tax_arrears(self, inn: str) -> dict[str, Any]:
         return await self._post("/v1/status/arrears", {"inn": inn})
 
-    # --- свежие справочники ---
+    # --- серверный справочник ---
     async def get_rates(self, kinds: list[str] | None = None) -> dict[str, Any]:
         return await self._get("/v1/rates", {"kinds": ",".join(kinds)} if kinds else None)
 
